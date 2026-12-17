@@ -4,3 +4,5 @@ numpy
 websocket-client
 plotly
 pydeck
+shapely
+requests
