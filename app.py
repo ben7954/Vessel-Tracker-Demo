@@ -1,12 +1,16 @@
+import base64
+import io
 import json
 import os
 from datetime import datetime
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
+from scipy.interpolate import griddata
 
 try:
     from shapely.geometry import LineString, Point, shape
@@ -22,7 +26,7 @@ st.set_page_config(page_title="Maritime Tracking & Dead Reckoning Dashboard", la
 st.title("🚢 European Corridor Vessel Tracker & Predictive Dashboard")
 st.markdown(
     "Tracking container vessels with scaled rectangular ship hulls, historical track paths, "
-    "land-aware dead-reckoning projection vectors, speed telemetry, and rich hover tooltips."
+    "land-aware dead-reckoning projection vectors, marine weather pattern visuals, and bad-weather impact alerts."
 )
 
 CSV_FILE = "vessel_historyv1.csv"
@@ -31,6 +35,16 @@ LAND_GEOJSON_FILE = "land_boundaries.geojson"
 NATURAL_EARTH_LAND_URL = (
     "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson"
 )
+WEATHERAPI_MARINE_URL = "https://api.weatherapi.com/v1/marine.json"
+
+# Corridor bounding box [west, south, east, north] for weather pattern rendering
+CORRIDOR_BOUNDS = [-6.0, 48.5, 6.0, 56.0]
+
+# Rough-weather cargo thresholds
+HIGH_WAVE_M = 3.0
+HIGH_WIND_KT = 28.0
+MOD_WAVE_M = 1.8
+MOD_WIND_KT = 18.0
 
 
 @st.cache_resource
@@ -75,7 +89,6 @@ def load_land_geometry():
         merged_land = unary_union(geoms)
         prepared_land = prep(merged_land)
 
-        # Build simplified polygon list for optional PyDeck map rendering
         render_rows = []
         for feat in geojson_data.get("features", []):
             geom_dict = feat.get("geometry")
@@ -96,10 +109,7 @@ def load_land_geometry():
 
 
 def project_with_land_boundary(start_lon, start_lat, sog_knots, cog_deg, hours_elapsed, prepared_land, step_hours=0.25):
-    """
-    Steps dead reckoning forward in small time increments, stopping at the last
-    valid sea coordinate before intersecting land.
-    """
+    """Steps dead reckoning forward in small increments and stops at the last sea point before land."""
     curr_lon = float(start_lon)
     curr_lat = float(start_lat)
     land_blocked = False
@@ -133,6 +143,158 @@ def project_with_land_boundary(start_lon, start_lat, sog_knots, cog_deg, hours_e
         remaining -= dt
 
     return curr_lon, curr_lat, land_blocked, actual_hours
+
+
+def _extract_marine_slot(payload: dict) -> dict:
+    """Pulls current/nearest hour marine fields from WeatherAPI marine.json payload."""
+    forecast_days = (payload.get("forecast") or {}).get("forecastday") or []
+    hours = (forecast_days[0].get("hour") or []) if forecast_days else []
+
+    now_hour = datetime.now().hour
+    slot = {}
+    if hours:
+        slot = min(
+            hours,
+            key=lambda h: abs(int(str(h.get("time", "00:00")).split(" ")[-1].split(":")[0]) - now_hour),
+        )
+
+    cur = payload.get("current") or {}
+
+    def pick_num(*keys):
+        for source in (slot, cur, payload):
+            for k in keys:
+                val = source.get(k)
+                if val is not None and val != "":
+                    try:
+                        return float(val)
+                    except (TypeError, ValueError):
+                        pass
+        return None
+
+    wind_kph = pick_num("wind_kph", "wind_kph_max")
+    gust_kph = pick_num("gust_kph", "gust_kph_max")
+    wave_m = pick_num("sig_ht_mt", "wave_ht_mt", "swell_ht_mt")
+    water_temp_c = pick_num("water_temp_c", "temp_c")
+
+    cond_obj = slot.get("condition") or cur.get("condition") or {}
+    condition_text = cond_obj.get("text") if isinstance(cond_obj, dict) else "Marine Forecast"
+
+    return {
+        "wind_kt": round(wind_kph / 1.852, 1) if wind_kph is not None else None,
+        "gust_kt": round(gust_kph / 1.852, 1) if gust_kph is not None else None,
+        "wave_m": round(wave_m, 2) if wave_m is not None else None,
+        "water_temp_c": round(water_temp_c, 1) if water_temp_c is not None else None,
+        "condition": condition_text or "Marine Forecast",
+    }
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def query_weatherapi_marine(q_lat: float, q_lon: float) -> dict:
+    """Queries WeatherAPI.com marine.json for a rounded coordinate pair."""
+    api_key = st.secrets.get("WEATHERAPI_KEY", "") or os.getenv("WEATHERAPI_KEY", "")
+    if not api_key:
+        return {
+            "wind_kt": None,
+            "gust_kt": None,
+            "wave_m": None,
+            "water_temp_c": None,
+            "condition": "Missing WEATHERAPI_KEY",
+            "ok": False,
+        }
+
+    try:
+        resp = requests.get(
+            WEATHERAPI_MARINE_URL,
+            params={"key": api_key, "q": f"{q_lat},{q_lon}", "days": 1},
+            timeout=12,
+        )
+        resp.raise_for_status()
+        parsed = _extract_marine_slot(resp.json())
+        parsed["ok"] = True
+        return parsed
+    except Exception as exc:
+        return {
+            "wind_kt": None,
+            "gust_kt": None,
+            "wave_m": None,
+            "water_temp_c": None,
+            "condition": f"Marine API error: {exc}",
+            "ok": False,
+        }
+
+
+def rate_cargo_weather_impact(wind_kt, wave_m):
+    """Classifies cargo speed/route impact from wind (knots) and wave/swell height (meters)."""
+    w_val = wind_kt if wind_kt is not None else 0.0
+    h_val = wave_m if wave_m is not None else 0.0
+
+    if wind_kt is None and wave_m is None:
+        return "No Marine Data", [148, 163, 184, 130], 0.0, 0.0
+
+    severity_score = max(w_val / HIGH_WIND_KT, h_val / HIGH_WAVE_M)
+
+    if w_val >= HIGH_WIND_KT or h_val >= HIGH_WAVE_M:
+        est_loss = min(28.0, round(10.0 + (severity_score - 1.0) * 14.0, 1))
+        return "High Impact", [239, 68, 68, 185], est_loss, round(severity_score, 2)
+    if w_val >= MOD_WIND_KT or h_val >= MOD_WAVE_M:
+        est_loss = round(4.0 + max(0.0, severity_score - 0.6) * 8.0, 1)
+        return "Moderate", [245, 158, 11, 155], est_loss, round(severity_score, 2)
+    return "Low / Calm", [56, 189, 248, 110], 0.0, round(severity_score, 2)
+
+
+def build_weather_pattern_data_uri(points_df: pd.DataFrame, bounds=CORRIDOR_BOUNDS):
+    """Renders a transparent weather-pattern PNG (contours + wind/wave intensity) for PyDeck BitmapLayer."""
+    if points_df.empty or "severity" not in points_df.columns:
+        return None
+
+    valid = points_df.dropna(subset=["lon", "lat", "severity"])
+    if len(valid) < 2:
+        return None
+
+    west, south, east, north = bounds
+    gx, gy = np.meshgrid(np.linspace(west, east, 110), np.linspace(south, north, 110))
+
+    grid_z = griddata(
+        (valid["lon"].values, valid["lat"].values),
+        valid["severity"].values,
+        (gx, gy),
+        method="linear",
+    )
+    if np.all(np.isnan(grid_z)):
+        grid_z = griddata(
+            (valid["lon"].values, valid["lat"].values),
+            valid["severity"].values,
+            (gx, gy),
+            method="nearest",
+        )
+    else:
+        nearest_z = griddata(
+            (valid["lon"].values, valid["lat"].values),
+            valid["severity"].values,
+            (gx, gy),
+            method="nearest",
+        )
+        grid_z = np.where(np.isnan(grid_z), nearest_z, grid_z)
+
+    fig, ax = plt.subplots(figsize=(7, 7), dpi=130)
+    fig.patch.set_alpha(0.0)
+    ax.set_facecolor("none")
+
+    levels = np.linspace(0.1, max(1.3, float(np.nanmax(grid_z)) + 0.1), 14)
+    ax.contourf(gx, gy, grid_z, levels=levels, cmap="plasma", alpha=0.55)
+    ax.contour(gx, gy, grid_z, levels=7, colors="#FFFFFF", linewidths=0.5, alpha=0.35)
+
+    ax.set_xlim(west, east)
+    ax.set_ylim(south, north)
+    ax.axis("off")
+    plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", transparent=True, pad_inches=0)
+    plt.close(fig)
+    buf.seek(0)
+    b64 = base64.b64encode(buf.read()).decode("utf-8")
+    return f"data:image/png;base64,{b64}"
 
 
 @st.cache_data(ttl=10)
@@ -212,7 +374,7 @@ else:
     cargo_only = st.sidebar.checkbox("📦 Show Container / Cargo Vessels Only", value=False)
 
     st.sidebar.markdown("---")
-    st.sidebar.subheader("🛤️ Track & Route Overlays")
+    st.sidebar.subheader("🛤️ Track, Land & Weather Overlays")
     show_history_tracks = st.sidebar.checkbox("Show Historical Track Lines", value=True)
     show_dr_vectors = st.sidebar.checkbox("Show Dead-Reckoning Vectors", value=True)
     show_land_polygons = st.sidebar.checkbox(
@@ -220,6 +382,8 @@ else:
         value=land_render_df is not None and not land_render_df.empty,
         disabled=land_render_df is None or land_render_df.empty,
     )
+    show_weather_overlay = st.sidebar.toggle("🌦️ Overlay Marine Weather Pattern", value=False)
+    weather_opacity = st.sidebar.slider("Weather Pattern Opacity", min_value=0.2, max_value=0.9, value=0.55, step=0.05)
     st.sidebar.caption(f"🗺️ Land Boundary Status: {land_status_msg}")
 
     st.sidebar.markdown("---")
@@ -399,6 +563,69 @@ else:
     proj_df = pd.DataFrame(projected_rows)
     proj_filtered = apply_vessel_filters(proj_df)
 
+    # --- Optional WeatherAPI marine.json Overlay & Cargo Impact Widget ---
+    weather_rows = []
+    impacted_cargo_rows = []
+    pattern_data_uri = None
+
+    if show_weather_overlay and not proj_filtered.empty:
+        for _, vrow in proj_filtered.iterrows():
+            v_lat = float(vrow["latitude"])
+            v_lon = float(vrow["longitude"])
+            q_lat = round(v_lat, 1)
+            q_lon = round(v_lon, 1)
+
+            wx = query_weatherapi_marine(q_lat, q_lon)
+            tier, marker_color, est_loss_pct, severity_val = rate_cargo_weather_impact(
+                wx["wind_kt"], wx["wave_m"]
+            )
+
+            wind_disp = f"{wx['wind_kt']} kt" if wx["wind_kt"] is not None else "N/A"
+            wave_disp = f"{wx['wave_m']} m" if wx["wave_m"] is not None else "N/A"
+
+            weather_rows.append(
+                {
+                    "mmsi": str(vrow["mmsi"]),
+                    "ship_name": vrow["ship_name"],
+                    "lat": v_lat,
+                    "lon": v_lon,
+                    "wind_kt": wx["wind_kt"],
+                    "wave_m": wx["wave_m"],
+                    "wind_disp": wind_disp,
+                    "wave_disp": wave_disp,
+                    "condition": wx["condition"],
+                    "tier": tier,
+                    "severity": severity_val,
+                    "color": marker_color,
+                }
+            )
+
+            if tier == "High Impact":
+                impacted_cargo_rows.append(
+                    {
+                        "Vessel": vrow["ship_name"],
+                        "MMSI": str(vrow["mmsi"]),
+                        "Destination": vrow.get("destination", "Unknown"),
+                        "Wind": wind_disp,
+                        "Waves / Swell": wave_disp,
+                        "Condition": wx["condition"],
+                        "Est. Speed Loss": f"~{est_loss_pct}%",
+                    }
+                )
+
+        wx_df = pd.DataFrame(weather_rows)
+        pattern_data_uri = build_weather_pattern_data_uri(wx_df, CORRIDOR_BOUNDS)
+
+        st.subheader("⚠️ Bad Weather Cargo Impact Widget")
+        if impacted_cargo_rows:
+            st.warning(
+                f"{len(impacted_cargo_rows)} vessel(s) in high-impact marine conditions "
+                f"(wind >= {HIGH_WIND_KT} kt or waves >= {HIGH_WAVE_M} m)."
+            )
+            st.dataframe(pd.DataFrame(impacted_cargo_rows), use_container_width=True, hide_index=True)
+        else:
+            st.success("No tracked vessels are currently in high-impact marine weather.")
+
     active_mmsis = set(proj_filtered["mmsi"].astype(str)) if not proj_filtered.empty else set()
     dr_vectors_filtered = [v for v in dr_vector_rows if v["mmsi"] in active_mmsis]
 
@@ -441,8 +668,8 @@ else:
     col3.metric("Active DR Vectors", len(dr_vectors_filtered))
     col4.metric("Land-Clamped DRs", land_clamped_count)
 
-    # --- PyDeck Interactive Map with Land Polygons, Hulls, Tracks & DR Vectors ---
-    st.subheader("🗺️ Interactive Vessel Map (Land Boundaries, Hulls, Tracks & DR Vectors)")
+    # --- PyDeck Interactive Map ---
+    st.subheader("🗺️ Interactive Vessel Map (Weather Patterns, Land Boundaries, Hulls & DR Vectors)")
 
     if not proj_filtered.empty:
         mid_lat = proj_filtered["latitude"].mean()
@@ -450,43 +677,70 @@ else:
 
         layers = []
 
-        if show_land_polygons and land_render_df is not None and not land_render_df.empty:
-            land_layer = pdk.Layer(
-                "PolygonLayer",
-                data=land_render_df,
-                get_polygon="polygon",
-                get_fill_color=[75, 85, 99, 110],
-                get_line_color=[148, 163, 184, 180],
-                line_width_min_pixels=1,
-                pickable=False,
+        if show_weather_overlay and pattern_data_uri:
+            layers.append(
+                pdk.Layer(
+                    "BitmapLayer",
+                    image=pattern_data_uri,
+                    bounds=CORRIDOR_BOUNDS,
+                    opacity=weather_opacity,
+                    pickable=False,
+                )
             )
-            layers.append(land_layer)
+
+        if show_land_polygons and land_render_df is not None and not land_render_df.empty:
+            layers.append(
+                pdk.Layer(
+                    "PolygonLayer",
+                    data=land_render_df,
+                    get_polygon="polygon",
+                    get_fill_color=[75, 85, 99, 110],
+                    get_line_color=[148, 163, 184, 180],
+                    line_width_min_pixels=1,
+                    pickable=False,
+                )
+            )
+
+        if show_weather_overlay and weather_rows:
+            layers.append(
+                pdk.Layer(
+                    "ScatterplotLayer",
+                    data=pd.DataFrame(weather_rows),
+                    get_position=["lon", "lat"],
+                    get_fill_color="color",
+                    get_radius=16000,
+                    pickable=True,
+                    auto_highlight=True,
+                )
+            )
 
         if show_history_tracks and history_track_rows:
-            history_layer = pdk.Layer(
-                "PathLayer",
-                data=pd.DataFrame(history_track_rows),
-                get_path="path",
-                get_color="color",
-                width_min_pixels=2,
-                width_max_pixels=5,
-                pickable=True,
-                auto_highlight=True,
+            layers.append(
+                pdk.Layer(
+                    "PathLayer",
+                    data=pd.DataFrame(history_track_rows),
+                    get_path="path",
+                    get_color="color",
+                    width_min_pixels=2,
+                    width_max_pixels=5,
+                    pickable=True,
+                    auto_highlight=True,
+                )
             )
-            layers.append(history_layer)
 
         if show_dr_vectors and dr_vectors_filtered:
-            dr_layer = pdk.Layer(
-                "PathLayer",
-                data=pd.DataFrame(dr_vectors_filtered),
-                get_path="path",
-                get_color="color",
-                width_min_pixels=3,
-                width_max_pixels=6,
-                pickable=True,
-                auto_highlight=True,
+            layers.append(
+                pdk.Layer(
+                    "PathLayer",
+                    data=pd.DataFrame(dr_vectors_filtered),
+                    get_path="path",
+                    get_color="color",
+                    width_min_pixels=3,
+                    width_max_pixels=6,
+                    pickable=True,
+                    auto_highlight=True,
+                )
             )
-            layers.append(dr_layer)
 
         rect_rows = []
         for _, row in proj_filtered.iterrows():
@@ -509,17 +763,18 @@ else:
 
         poly_df = pd.DataFrame(rect_rows)
 
-        hull_layer = pdk.Layer(
-            "PolygonLayer",
-            data=poly_df,
-            get_polygon="polygon",
-            get_fill_color="status_color",
-            get_line_color=[255, 255, 255],
-            line_width_min_pixels=1,
-            pickable=True,
-            auto_highlight=True,
+        layers.append(
+            pdk.Layer(
+                "PolygonLayer",
+                data=poly_df,
+                get_polygon="polygon",
+                get_fill_color="status_color",
+                get_line_color=[255, 255, 255],
+                line_width_min_pixels=1,
+                pickable=True,
+                auto_highlight=True,
+            )
         )
-        layers.append(hull_layer)
 
         tooltip_config = {
             "html": (
@@ -529,7 +784,8 @@ else:
                 "<b>ETA:</b> {eta_countdown}<br/>"
                 "<b>Speed:</b> {speed_over_ground} knots<br/>"
                 "<b>Status:</b> {tracking_status}<br/>"
-                "<b>Track/Vector:</b> {line_type} ({detail})"
+                "<b>Track/Vector:</b> {line_type} ({detail})<br/>"
+                "<b>Marine Weather:</b> {tier} (Wind: {wind_disp}, Waves: {wave_disp})"
             ),
             "style": {"backgroundColor": "#1E1E1E", "color": "white", "zIndex": "9999"},
         }
@@ -537,7 +793,10 @@ else:
         view_state = pdk.ViewState(latitude=mid_lat, longitude=mid_lon, zoom=7, pitch=0)
 
         r = pdk.Deck(layers=layers, initial_view_state=view_state, tooltip=tooltip_config)
-        map_key = f"vessel_map_hist_{show_history_tracks}_dr_{show_dr_vectors}_land_{show_land_polygons}"
+        map_key = (
+            f"vessel_map_hist_{show_history_tracks}_dr_{show_dr_vectors}"
+            f"_land_{show_land_polygons}_wx_{show_weather_overlay}_{weather_opacity}"
+        )
         st.pydeck_chart(r, key=map_key, use_container_width=True)
     else:
         st.info("No vessels match your active filters on the map.")
@@ -568,4 +827,5 @@ else:
     # --- Raw Logged Data Expander ---
     with st.expander("🔍 View Full Raw Historical Logs"):
         st.dataframe(filtered_df.sort_values("timestamp", ascending=False))
+
 
