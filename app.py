@@ -32,6 +32,7 @@ st.markdown(
 CSV_FILE = "vessel_historyv1.csv"
 STATIC_CSV_FILE = "vessel_metadata.csv"
 LAND_GEOJSON_FILE = "land_boundaries.geojson"
+WEATHERAPI_KEY_FILE = "weatherapi_key.txt"  # Update if your gitignored file has another name
 NATURAL_EARTH_LAND_URL = (
     "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson"
 )
@@ -45,6 +46,49 @@ HIGH_WAVE_M = 3.0
 HIGH_WIND_KT = 28.0
 MOD_WAVE_M = 1.8
 MOD_WIND_KT = 18.0
+
+
+def _load_weatherapi_key() -> str:
+    """Loads WeatherAPI key from env var or gitignored key file (handles 'weather API Key=...' or raw key)."""
+    env_key = (os.getenv("WEATHERAPI_KEY") or "").strip()
+    if env_key:
+        return env_key
+
+    candidate_files = [
+        WEATHERAPI_KEY_FILE,
+        "weather_api_key.txt",
+        "api_key.txt",
+        ".env",
+    ]
+    seen = set()
+
+    for path in candidate_files:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        key_name, val = line.split("=", 1)
+                        normalized_name = key_name.strip().lower().replace("_", " ")
+                        if normalized_name in {"weather api key", "weatherapi key", "api key"}:
+                            cleaned = val.strip().strip('"').strip("'")
+                            if cleaned:
+                                return cleaned
+                    else:
+                        cleaned = line.strip('"').strip("'")
+                        if cleaned:
+                            return cleaned
+        except OSError:
+            pass
+
+    return ""
 
 
 @st.cache_resource
@@ -191,14 +235,14 @@ def _extract_marine_slot(payload: dict) -> dict:
 @st.cache_data(ttl=1800, show_spinner=False)
 def query_weatherapi_marine(q_lat: float, q_lon: float) -> dict:
     """Queries WeatherAPI.com marine.json for a rounded coordinate pair."""
-    api_key = st.secrets.get("WEATHERAPI_KEY", "") or os.getenv("WEATHERAPI_KEY", "")
+    api_key = _load_weatherapi_key()
     if not api_key:
         return {
             "wind_kt": None,
             "gust_kt": None,
             "wave_m": None,
             "water_temp_c": None,
-            "condition": "Missing WEATHERAPI_KEY",
+            "condition": f"Missing WeatherAPI key in {WEATHERAPI_KEY_FILE} or WEATHERAPI_KEY",
             "ok": False,
         }
 
