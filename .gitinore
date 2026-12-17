@@ -1,2 +1,3 @@
 vessel_history.csv
 vessel_metadata.csv
+WEATHERAPI_KEY = "3097ab842ec346048be151723261712"
