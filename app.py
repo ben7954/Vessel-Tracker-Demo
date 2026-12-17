@@ -1,17 +1,138 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
+import json
 import os
 from datetime import datetime
+
+import numpy as np
+import pandas as pd
 import pydeck as pdk
+import requests
+import streamlit as st
+
+try:
+    from shapely.geometry import LineString, Point, shape
+    from shapely.ops import unary_union
+    from shapely.prepared import prep
+
+    SHAPELY_AVAILABLE = True
+except ImportError:
+    SHAPELY_AVAILABLE = False
 
 st.set_page_config(page_title="Maritime Tracking & Dead Reckoning Dashboard", layout="wide")
 
 st.title("🚢 European Corridor Vessel Tracker & Predictive Dashboard")
-st.markdown("Tracking container vessels with scaled rectangular ship hulls, historical track paths, dead-reckoning projection vectors, speed telemetry, and rich hover tooltips.")
+st.markdown(
+    "Tracking container vessels with scaled rectangular ship hulls, historical track paths, "
+    "land-aware dead-reckoning projection vectors, speed telemetry, and rich hover tooltips."
+)
 
 CSV_FILE = "vessel_historyv1.csv"
 STATIC_CSV_FILE = "vessel_metadata.csv"
+LAND_GEOJSON_FILE = "land_boundaries.geojson"
+NATURAL_EARTH_LAND_URL = (
+    "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson"
+)
+
+
+@st.cache_resource
+def load_land_geometry():
+    """Loads land polygons from a local GeoJSON file or Natural Earth fallback."""
+    if not SHAPELY_AVAILABLE:
+        return None, None, "Shapely not installed (land clamping disabled)"
+
+    geojson_data = None
+    source_label = None
+
+    if os.path.exists(LAND_GEOJSON_FILE):
+        try:
+            with open(LAND_GEOJSON_FILE, "r", encoding="utf-8") as f:
+                geojson_data = json.load(f)
+            source_label = LAND_GEOJSON_FILE
+        except Exception as exc:
+            return None, None, f"Error reading {LAND_GEOJSON_FILE}: {exc}"
+    else:
+        try:
+            resp = requests.get(NATURAL_EARTH_LAND_URL, timeout=10)
+            resp.raise_for_status()
+            geojson_data = resp.json()
+            source_label = "Natural Earth 110m Land"
+        except Exception as exc:
+            return None, None, f"Could not load land GeoJSON: {exc}"
+
+    try:
+        geoms = []
+        for feat in geojson_data.get("features", []):
+            geom_dict = feat.get("geometry")
+            if geom_dict:
+                geom = shape(geom_dict)
+                if not geom.is_valid:
+                    geom = geom.buffer(0)
+                if not geom.is_empty:
+                    geoms.append(geom)
+
+        if not geoms:
+            return None, None, "No valid land polygons found in GeoJSON"
+
+        merged_land = unary_union(geoms)
+        prepared_land = prep(merged_land)
+
+        # Build simplified polygon list for optional PyDeck map rendering
+        render_rows = []
+        for feat in geojson_data.get("features", []):
+            geom_dict = feat.get("geometry")
+            if not geom_dict:
+                continue
+            g_type = geom_dict.get("type")
+            coords = geom_dict.get("coordinates")
+            if g_type == "Polygon" and coords:
+                render_rows.append({"polygon": coords[0]})
+            elif g_type == "MultiPolygon" and coords:
+                for poly_coords in coords:
+                    if poly_coords:
+                        render_rows.append({"polygon": poly_coords[0]})
+
+        return prepared_land, pd.DataFrame(render_rows), f"Loaded ({source_label})"
+    except Exception as exc:
+        return None, None, f"Failed to parse land geometry: {exc}"
+
+
+def project_with_land_boundary(start_lon, start_lat, sog_knots, cog_deg, hours_elapsed, prepared_land, step_hours=0.25):
+    """
+    Steps dead reckoning forward in small time increments, stopping at the last
+    valid sea coordinate before intersecting land.
+    """
+    curr_lon = float(start_lon)
+    curr_lat = float(start_lat)
+    land_blocked = False
+    actual_hours = 0.0
+
+    if hours_elapsed <= 0.0 or sog_knots <= 0.0 or pd.isna(cog_deg):
+        return curr_lon, curr_lat, False, 0.0
+
+    angle_rad = np.radians(float(cog_deg))
+    sin_a = np.sin(angle_rad)
+    cos_a = np.cos(angle_rad)
+
+    remaining = float(hours_elapsed)
+    while remaining > 1e-9:
+        dt = min(step_hours, remaining)
+        dist_deg = (float(sog_knots) * dt) / 60.0
+
+        cand_lat = curr_lat + dist_deg * cos_a
+        cos_lat = np.cos(np.radians(cand_lat))
+        cand_lon = curr_lon + ((dist_deg * sin_a) / cos_lat if abs(cos_lat) > 1e-6 else 0.0)
+
+        if prepared_land is not None:
+            cand_pt = Point(cand_lon, cand_lat)
+            seg = LineString([(curr_lon, curr_lat), (cand_lon, cand_lat)])
+            if prepared_land.contains(cand_pt) or prepared_land.intersects(seg):
+                land_blocked = True
+                break
+
+        curr_lon, curr_lat = cand_lon, cand_lat
+        actual_hours += dt
+        remaining -= dt
+
+    return curr_lon, curr_lat, land_blocked, actual_hours
 
 
 @st.cache_data(ttl=10)
@@ -25,7 +146,9 @@ def load_data():
     df["longitude"] = pd.to_numeric(df["longitude"], errors="coerce")
     df = df.dropna(subset=["timestamp", "latitude", "longitude"])
 
-    meta_df = pd.DataFrame(columns=["mmsi", "destination", "eta_month", "eta_day", "eta_hour", "eta_minute", "timestamp"])
+    meta_df = pd.DataFrame(
+        columns=["mmsi", "destination", "eta_month", "eta_day", "eta_hour", "eta_minute", "timestamp"]
+    )
     if os.path.exists(STATIC_CSV_FILE):
         meta_df = pd.read_csv(STATIC_CSV_FILE)
         meta_df["timestamp"] = pd.to_datetime(meta_df["timestamp"], errors="coerce")
@@ -34,6 +157,7 @@ def load_data():
     return df, meta_df
 
 
+prepared_land, land_render_df, land_status_msg = load_land_geometry()
 df, meta_df = load_data()
 
 if df.empty:
@@ -42,7 +166,6 @@ else:
     df["mmsi"] = df["mmsi"].astype(str).str.strip()
     df["ship_name"] = df["ship_name"].fillna("Unknown").astype(str).str.strip()
 
-    # Ensure speed and course columns are numeric
     if "speed_over_ground" in df.columns:
         df["speed_over_ground"] = pd.to_numeric(df["speed_over_ground"], errors="coerce").fillna(0.0)
     else:
@@ -53,7 +176,6 @@ else:
     else:
         df["cog"] = np.nan
 
-    # Merge destination metadata if available
     if not meta_df.empty:
         meta_df["mmsi"] = meta_df["mmsi"].astype(str).str.strip()
         df = pd.merge(
@@ -93,11 +215,18 @@ else:
     st.sidebar.subheader("🛤️ Track & Route Overlays")
     show_history_tracks = st.sidebar.checkbox("Show Historical Track Lines", value=True)
     show_dr_vectors = st.sidebar.checkbox("Show Dead-Reckoning Vectors", value=True)
+    show_land_polygons = st.sidebar.checkbox(
+        "Show Land Boundaries (GeoJSON)",
+        value=land_render_df is not None and not land_render_df.empty,
+        disabled=land_render_df is None or land_render_df.empty,
+    )
+    st.sidebar.caption(f"🗺️ Land Boundary Status: {land_status_msg}")
 
     st.sidebar.markdown("---")
     st.sidebar.subheader("🎨 Map Color Customizer")
     live_color_hex = st.sidebar.color_picker("Live Signal Color", "#00C864")
     pred_color_hex = st.sidebar.color_picker("Dead Reckoning Color", "#FF8C00")
+    clamped_color_hex = st.sidebar.color_picker("Land-Clamped DR Color", "#EF4444")
     track_color_hex = st.sidebar.color_picker("Historical Track Color", "#38BDF8")
 
     def hex_to_rgb(hex_str, alpha=220):
@@ -106,6 +235,7 @@ else:
 
     live_rgb = hex_to_rgb(live_color_hex, alpha=220)
     pred_rgb = hex_to_rgb(pred_color_hex, alpha=220)
+    clamped_rgb = hex_to_rgb(clamped_color_hex, alpha=220)
     track_rgb = hex_to_rgb(track_color_hex, alpha=190)
 
     container_keywords = [
@@ -158,10 +288,11 @@ else:
 
     filtered_df = apply_vessel_filters(df)
 
-    # --- Dead Reckoning, Speed & ETA Calculation ---
+    # --- Dead Reckoning, Land Boundary Check & ETA Calculation ---
     now = datetime.now()
     projected_rows = []
     dr_vector_rows = []
+    land_clamped_count = 0
 
     for mmsi, group in df.groupby("mmsi"):
         latest = group.sort_values("timestamp").iloc[-1].copy()
@@ -173,6 +304,8 @@ else:
 
         hours_elapsed = max(0.0, (now - latest["timestamp"]).total_seconds() / 3600.0)
         is_predicted = False
+        land_blocked = False
+        actual_dr_hours = 0.0
 
         if (
             hours_elapsed > 0.1
@@ -180,23 +313,39 @@ else:
             and pd.notnull(latest["speed_over_ground"])
             and latest["speed_over_ground"] > 0
         ):
-            distance_nm = latest["speed_over_ground"] * hours_elapsed
-            distance_deg = distance_nm / 60.0
-            angle_rad = np.radians(latest["cog"])
+            proj_lon, proj_lat, land_blocked, actual_dr_hours = project_with_land_boundary(
+                start_lon=raw_lon,
+                start_lat=raw_lat,
+                sog_knots=latest["speed_over_ground"],
+                cog_deg=latest["cog"],
+                hours_elapsed=hours_elapsed,
+                prepared_land=prepared_land,
+                step_hours=0.25,
+            )
 
-            proj_lat = raw_lat + distance_deg * np.cos(angle_rad)
-            cos_lat = np.cos(np.radians(proj_lat))
-            if abs(cos_lat) > 1e-6:
-                proj_lon = raw_lon + (distance_deg * np.sin(angle_rad)) / cos_lat
+            moved_dist = np.hypot(proj_lon - raw_lon, proj_lat - raw_lat)
+            if moved_dist > 1e-6 or land_blocked:
+                is_predicted = True
+                latest["latitude"] = proj_lat
+                latest["longitude"] = proj_lon
 
-            latest["latitude"] = proj_lat
-            latest["longitude"] = proj_lon
-            latest.loc["tracking_status"] = f"Predicted (+{hours_elapsed:.1f}h)"
-            latest.loc["status_color"] = pred_rgb
-            is_predicted = True
-        else:
+                if land_blocked:
+                    land_clamped_count += 1
+                    latest.loc["tracking_status"] = f"Land-Clamped (+{actual_dr_hours:.1f}/{hours_elapsed:.1f}h)"
+                    latest.loc["status_color"] = clamped_rgb
+                    latest.loc["line_type"] = "Dead-Reckoning (Land-Clamped)"
+                    latest.loc["detail"] = f"Stopped at coast @ {latest['speed_over_ground']:.1f} kn"
+                else:
+                    latest.loc["tracking_status"] = f"Predicted (+{hours_elapsed:.1f}h)"
+                    latest.loc["status_color"] = pred_rgb
+                    latest.loc["line_type"] = "Dead-Reckoning Projection"
+                    latest.loc["detail"] = f"+{hours_elapsed:.1f}h @ {latest['speed_over_ground']:.1f} kn"
+
+        if not is_predicted:
             latest.loc["tracking_status"] = "Live / Recent"
             latest.loc["status_color"] = live_rgb
+            latest.loc["line_type"] = "Live Fix"
+            latest.loc["detail"] = "No projection needed"
 
         # Strict ETA Validation
         eta_str = "Not Available"
@@ -235,26 +384,24 @@ else:
         latest["eta_countdown"] = eta_str
         projected_rows.append(latest)
 
-        if is_predicted:
+        if is_predicted and (abs(proj_lon - raw_lon) > 1e-6 or abs(proj_lat - raw_lat) > 1e-6):
             dr_vector_rows.append(
                 {
                     "mmsi": str(mmsi),
                     "ship_name": latest["ship_name"],
-                    "line_type": "Dead-Reckoning Projection",
-                    "detail": f"+{hours_elapsed:.1f}h @ {latest['speed_over_ground']:.1f} kn",
+                    "line_type": latest["line_type"],
+                    "detail": latest["detail"],
                     "path": [[raw_lon, raw_lat], [proj_lon, proj_lat]],
-                    "color": pred_rgb,
+                    "color": clamped_rgb if land_blocked else pred_rgb,
                 }
             )
 
     proj_df = pd.DataFrame(projected_rows)
     proj_filtered = apply_vessel_filters(proj_df)
 
-    # Filter dead-reckoning vectors to match currently filtered vessels
     active_mmsis = set(proj_filtered["mmsi"].astype(str)) if not proj_filtered.empty else set()
     dr_vectors_filtered = [v for v in dr_vector_rows if v["mmsi"] in active_mmsis]
 
-    # Build historical track paths from filtered_df (requires >= 2 distinct points per vessel)
     history_track_rows = []
     if not filtered_df.empty:
         for mmsi, grp in filtered_df.sort_values("timestamp").groupby("mmsi"):
@@ -291,17 +438,29 @@ else:
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Unique Vessels Tracked", df["mmsi"].nunique())
     col2.metric("Filtered Vessels Shown", len(proj_filtered))
-    col3.metric("Historical Tracks (2+ pts)", len(history_track_rows))
-    col4.metric("Active DR Vectors (>6m)", len(dr_vectors_filtered))
+    col3.metric("Active DR Vectors", len(dr_vectors_filtered))
+    col4.metric("Land-Clamped DRs", land_clamped_count)
 
-    # --- PyDeck Interactive Map with Hulls, Historical Tracks & DR Vectors ---
-    st.subheader("🗺️ Interactive Vessel Map (Hulls, Tracks & Dead-Reckoning Vectors)")
+    # --- PyDeck Interactive Map with Land Polygons, Hulls, Tracks & DR Vectors ---
+    st.subheader("🗺️ Interactive Vessel Map (Land Boundaries, Hulls, Tracks & DR Vectors)")
 
     if not proj_filtered.empty:
         mid_lat = proj_filtered["latitude"].mean()
         mid_lon = proj_filtered["longitude"].mean()
 
         layers = []
+
+        if show_land_polygons and land_render_df is not None and not land_render_df.empty:
+            land_layer = pdk.Layer(
+                "PolygonLayer",
+                data=land_render_df,
+                get_polygon="polygon",
+                get_fill_color=[75, 85, 99, 110],
+                get_line_color=[148, 163, 184, 180],
+                line_width_min_pixels=1,
+                pickable=False,
+            )
+            layers.append(land_layer)
 
         if show_history_tracks and history_track_rows:
             history_layer = pdk.Layer(
@@ -334,9 +493,8 @@ else:
             lat = row["latitude"]
             lon = row["longitude"]
 
-            # Tighter port-scale dimensions to prevent massive overlapping when zoomed in
-            lat_size = 0.0025  # ~0.15 nautical miles length
-            lon_size = 0.005   # ~0.15 nautical miles width
+            lat_size = 0.0025
+            lon_size = 0.005
 
             polygon = [
                 [lon - lon_size / 2, lat - lat_size / 2],
@@ -379,7 +537,7 @@ else:
         view_state = pdk.ViewState(latitude=mid_lat, longitude=mid_lon, zoom=7, pitch=0)
 
         r = pdk.Deck(layers=layers, initial_view_state=view_state, tooltip=tooltip_config)
-        map_key = f"vessel_map_hist_{show_history_tracks}_dr_{show_dr_vectors}"
+        map_key = f"vessel_map_hist_{show_history_tracks}_dr_{show_dr_vectors}_land_{show_land_polygons}"
         st.pydeck_chart(r, key=map_key, use_container_width=True)
     else:
         st.info("No vessels match your active filters on the map.")
@@ -410,3 +568,4 @@ else:
     # --- Raw Logged Data Expander ---
     with st.expander("🔍 View Full Raw Historical Logs"):
         st.dataframe(filtered_df.sort_values("timestamp", ascending=False))
+
